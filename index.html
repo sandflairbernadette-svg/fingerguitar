@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Finger Strings</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font:16px system-ui,sans-serif;overflow:hidden}
+  video,canvas{position:fixed;inset:0;width:100%;height:100%}
+  video{object-fit:cover}
+  body.mirror video{transform:scaleX(-1)}
+  #status{position:fixed;top:calc(env(safe-area-inset-top) + 12px);left:12px;right:12px;text-align:center;text-shadow:0 1px 3px #000}
+  nav{position:fixed;bottom:calc(env(safe-area-inset-bottom) + 20px);left:0;right:0;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  button{background:#000a;color:#fff;border:1px solid #fff8;border-radius:24px;padding:12px 16px;font:inherit}
+</style>
+</head>
+<body class="mirror">
+<video id="video" playsinline muted autoplay></video>
+<canvas id="canvas"></canvas>
+<div id="status"></div>
+<button id="start" style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:1;font-size:22px">Start</button>
+<nav>
+  <button id="undo">Undo</button>
+  <button id="clear">Clear</button>
+  <button id="teach">Teach gesture</button>
+  <button id="reset">Reset gesture</button>
+  <button id="flip">Flip</button>
+  <button id="bones">Hide skeleton</button>
+</nav>
+<script type="module">
+import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/vision_bundle.mjs';
+// String logic. Hands are arrays of 21 {x,y} points in screen pixels.
+const MAX_STRINGS = 32;
+
+// Shortest string gets the lowest chord. Notes are MIDI numbers.
+const CHORDS = [
+  ['C', 48, 'maj'], ['Dm', 50, 'min'], ['Em', 52, 'min'], ['F', 53, 'maj'], ['G', 55, 'maj'], ['Am', 57, 'min'],
+  ['C', 60, 'maj'], ['Dm', 62, 'min'], ['Em', 64, 'min'], ['F', 65, 'maj'], ['G', 67, 'maj'], ['Am', 69, 'min']
+].map(([name, root, kind]) => ({ name, notes: [root, root + (kind === 'maj' ? 4 : 3), root + 7, root + 12] }));
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+const chordFor = (a, b, span) =>
+  Math.min(CHORDS.length - 1, Math.floor(dist(a, b) / span * CHORDS.length));
+
+// Signed side of p relative to string s, or null if p is beyond its ends.
+function side(s, p) {
+  const dx = s.b.x - s.a.x, dy = s.b.y - s.a.y;
+  const t = ((p.x - s.a.x) * dx + (p.y - s.a.y) * dy) / (dx * dx + dy * dy);
+  return t < 0 || t > 1 ? null : Math.sign(dx * (p.y - s.a.y) - dy * (p.x - s.a.x));
+}
+
+function createStrings(play) {
+  const list = [];
+  let draft = null, missed = 0, tips = [];
+  const pinched = [];
+  let removed = [], placedAt = -1e9;
+
+  // Separate on/off thresholds stop the pinch from flickering.
+  function isPinch(hand, i) {
+    const ratio = dist(hand[4], hand[8]) / (dist(hand[0], hand[9]) || 1);
+    pinched[i] = ratio < (pinched[i] ? 0.55 : 0.35);
+    return pinched[i];
+  }
+
+  function commit(now) {
+    if (draft && dist(draft.a, draft.b) > 40) {
+      list.push({ a: draft.a, b: draft.b, chord: draft.chord, hit: now });
+      if (list.length > MAX_STRINGS) list.shift();
+      play(draft.chord, 1);
+      placedAt = now;
+      removed = [];
+    }
+    draft = null;
+    missed = 0;
+  }
+
+  function update(hands, now, span) {
+    const sorted = [...hands].sort((a, b) => a[0].x - b[0].x);
+    const pinch = sorted.map(isPinch);
+
+    if (sorted.length === 2 && pinch[0] && pinch[1]) {
+      const a = mid(sorted[0][4], sorted[0][8]), b = mid(sorted[1][4], sorted[1][8]);
+      const chord = chordFor(a, b, span);
+      if (draft && chord !== draft.chord) play(chord, 0.4); // hear the pitch move while stretching
+      draft = { a, b, chord };
+      missed = 0;
+    } else if (draft && ++missed >= 4) {
+      commit(now); // released for several frames, so it is not a tracking glitch
+    }
+
+    // An open hand's index fingertip crossing a string plucks it.
+    const next = draft ? [] : sorted.map((h, i) => (pinch[i] ? null : h[8]));
+    next.forEach((p, i) => {
+      const prev = tips[i];
+      // A large jump means the hands swapped or tracking was lost.
+      if (!p || !prev || dist(p, prev) > span / 3) return;
+      for (const s of list) {
+        const before = side(s, prev), after = side(s, p);
+        if (before && after !== null && before !== after && now - s.hit > 400) {
+          s.hit = now;
+          play(s.chord, 1);
+        }
+      }
+    });
+    tips = next;
+  }
+
+  return {
+    list,
+    get draft() { return draft; },
+    get placedAt() { return placedAt; },
+    update,
+    // Undo right after a clear brings the strings back.
+    undo() {
+      if (!list.length && removed.length) list.push(...removed.splice(0));
+      else list.pop();
+    },
+    clear() { if (list.length) removed = list.splice(0); draft = null; },
+    scale(sx, sy) {
+      for (const s of [...list, ...removed]) for (const p of [s.a, s.b]) { p.x *= sx; p.y *= sy; }
+    }
+  };
+}
+
+let ac, out;
+
+// Phones only allow sound after a tap, so call this from a tap handler.
+function unlockAudio() {
+  if (!ac) {
+    ac = new (window.AudioContext || window.webkitAudioContext)();
+    out = ac.createDynamicsCompressor(); // keeps many strings from distorting
+    out.connect(ac.destination);
+  }
+  ac.resume();
+}
+
+function playChord(index, volume) {
+  if (!ac) return;
+  CHORDS[index].notes.forEach((note, i) => {
+    const t = ac.currentTime + i * 0.035; // slight strum
+    const osc = ac.createOscillator(), gain = ac.createGain(), filter = ac.createBiquadFilter();
+    osc.type = 'sawtooth';
+    osc.frequency.value = 440 * 2 ** ((note - 69) / 12);
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(3500, t);
+    filter.frequency.exponentialRampToValueAtTime(500, t + 1);
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(0.16 * volume, t + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 1.6 * volume);
+    osc.connect(filter).connect(gain).connect(out);
+    osc.start(t);
+    osc.stop(t + 1.7 * volume);
+  });
+}
+// Hold a still hand in the "clear" shape to delete all strings.
+const HOLD_MS = 1000, TEACH_MS = 3000;
+
+
+
+// Shape of a hand, independent of where it is, how big it is and how it is tilted.
+function signature(hand) {
+  const o = hand[0], size = dist(o, hand[9]) || 1;
+  const angle = -Math.PI / 2 - Math.atan2(hand[9].y - o.y, hand[9].x - o.x);
+  const c = Math.cos(angle), s = Math.sin(angle);
+  return hand.map(p => {
+    const x = p.x - o.x, y = p.y - o.y;
+    return { x: (x * c - y * s) / size, y: (x * s + y * c) / size };
+  });
+}
+
+function matches(hand, saved) {
+  const now = signature(hand);
+  // Mirroring lets a shape taught with one hand work with the other.
+  return [1, -1].some(m =>
+    now.reduce((sum, p, i) => sum + Math.hypot(p.x * m - saved[i].x, p.y - saved[i].y), 0) / 21 < 0.22);
+}
+
+function isOpenPalm(h) {
+  const fingers = [8, 12, 16, 20].every(t => dist(h[t], h[0]) > dist(h[t - 2], h[0]) * 1.25);
+  return fingers && dist(h[4], h[17]) > dist(h[2], h[17]) * 1.15 && dist(h[4], h[8]) > dist(h[0], h[9]) * 0.6;
+}
+
+function createGestures(strings, storage) {
+  let saved = null, hold = null, armed = true, teaching = null;
+  try { saved = JSON.parse(storage?.getItem('clearGesture')); } catch { /* storage blocked */ }
+
+  const save = value => {
+    saved = value;
+    try {
+      value ? storage?.setItem('clearGesture', JSON.stringify(value)) : storage?.removeItem('clearGesture');
+    } catch { /* remembered until the app closes */ }
+  };
+
+  return {
+    teach(now) { teaching = { until: now + TEACH_MS }; hold = null; },
+    forget: () => save(null),
+    get custom() { return !!saved; },
+    // Returns what the screen should show: a countdown, or a progress ring.
+    update(hands, now) {
+      if (teaching) {
+        const left = teaching.until - now;
+        if (left > 0) return { message: `Hold your gesture: ${Math.ceil(left / 1000)}` };
+        if (!hands.length) { teaching.until = now + 1000; return { message: 'No hand seen. Hold it up.' }; }
+        save(signature(hands[0]));
+        teaching = null;
+        armed = false; // lower the hand before it can clear anything
+        return {};
+      }
+      const hand = hands.find(h => (saved ? matches(h, saved) : isOpenPalm(h)));
+      if (!hand) { hold = null; armed = true; return {}; }
+      // Ignore the hand that opens right after placing a string.
+      if (!armed || !strings.list.length || strings.draft || now - strings.placedAt < 1500) {
+        hold = null;
+        return {};
+      }
+      const size = dist(hand[0], hand[9]);
+      if (!hold || dist(hold.at, hand[9]) > size * 0.35) hold = { at: { ...hand[9] }, since: now };
+      const progress = (now - hold.since) / HOLD_MS;
+      if (progress < 1) return { ring: { ...hand[9], progress } };
+      strings.clear();
+      hold = null;
+      armed = false;
+      return { message: 'Cleared. Pinch to make a new string.' };
+    }
+  };
+}
+// Drawing only. Takes hands as arrays of 21 {x,y} points in screen pixels.
+
+const TAU = Math.PI * 2;
+const TIPS = [4, 8, 12, 16, 20];
+// Each chain runs from the wrist to a fingertip, so light can travel along it.
+const CHAINS = [[0,1,2,3,4],[0,5,6,7,8],[0,9,10,11,12],[0,13,14,15,16],[0,17,18,19,20]];
+const PALM = [5, 9, 13, 17];
+
+function createRenderer(ctx) {
+  let sparks = [], notes = [], trails = [], previous = 0;
+  const played = new WeakMap();
+
+  // Layered strokes look like neon and are much cheaper on phones than shadowBlur.
+  function neon(trace, hue, width, strength = 1) {
+    for (const [w, alpha, light] of [[5, .08, 55], [2.6, .2, 60], [1.2, .85, 65], [.4, .9, 92]]) {
+      ctx.strokeStyle = `hsl(${hue} 100% ${light}% / ${Math.min(1, alpha * strength)})`;
+      ctx.lineWidth = width * w;
+      ctx.beginPath(); trace(); ctx.stroke();
+    }
+  }
+
+  function orb(x, y, r, hue, alpha = 1) {
+    for (const [s, a, light] of [[2.8, .12, 55], [1.7, .3, 60], [1, .9, 68], [.45, 1, 95]]) {
+      ctx.fillStyle = `hsl(${hue} 100% ${light}% / ${a * alpha})`;
+      ctx.beginPath(); ctx.arc(x, y, r * s, 0, TAU); ctx.fill();
+    }
+  }
+
+  function arcs(p, r, hue, spin) {
+    ctx.strokeStyle = `hsl(${hue} 100% 70% / .9)`;
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath(); ctx.arc(p.x, p.y, r, spin + i * TAU / 3, spin + i * TAU / 3 + 1.2); ctx.stroke();
+    }
+  }
+
+  function skeleton(hand, h, time, dt) {
+    const hue = h ? 290 : 160;
+    const size = Math.hypot(hand[9].x - hand[0].x, hand[9].y - hand[0].y);
+
+    // see-through palm
+    ctx.fillStyle = `hsl(${hue} 100% 60% / ${.12 + .05 * Math.sin(time / 300)})`;
+    ctx.beginPath();
+    [0, 1, 5, 9, 13, 17].forEach((i, n) => (n ? ctx.lineTo : ctx.moveTo).call(ctx, hand[i].x, hand[i].y));
+    ctx.closePath(); ctx.fill();
+
+    neon(() => {
+      for (const chain of CHAINS) chain.forEach((i, n) => (n ? ctx.lineTo : ctx.moveTo).call(ctx, hand[i].x, hand[i].y));
+      PALM.forEach((i, n) => (n ? ctx.lineTo : ctx.moveTo).call(ctx, hand[i].x, hand[i].y));
+    }, hue, 3);
+
+    // pulses of light running from wrist to fingertips
+    CHAINS.forEach((chain, c) => {
+      const t = ((time / 900 + c * .13 + h * .5) % 1) * 4;
+      const i = Math.floor(t), f = t - i, a = hand[chain[i]], b = hand[chain[i + 1]];
+      orb(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, 3.5, hue + 40);
+    });
+
+    hand.forEach((p, i) => orb(p.x, p.y, TIPS.includes(i) ? 5 : 3.5 + Math.sin(time / 220 - i) * .8, hue));
+
+    // fading trails and a spinning ring on each fingertip
+    TIPS.forEach((tip, i) => {
+      const trail = (trails[h * 5 + i] ||= []), p = hand[tip], last = trail.at(-1);
+      if (last && Math.hypot(p.x - last.x, p.y - last.y) > size) trail.length = 0;
+      trail.push({ x: p.x, y: p.y, age: 0 });
+      for (const q of trail) q.age += dt;
+      while (trail.length && (trail[0].age > .25 || trail.length > 16)) trail.shift();
+      for (let n = 1; n < trail.length; n++) {
+        ctx.strokeStyle = `hsl(${hue + 40} 100% 70% / ${n / trail.length * .6})`;
+        ctx.lineWidth = n / trail.length * 9;
+        ctx.beginPath(); ctx.moveTo(trail[n - 1].x, trail[n - 1].y); ctx.lineTo(trail[n].x, trail[n].y); ctx.stroke();
+      }
+      arcs(p, 12, hue + 40, time / 250 * (h ? -1 : 1) + i);
+    });
+  }
+
+  function string(s, time) {
+    const { a, b, chord } = s;
+    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len, ny = dx / len;
+    const age = (time - (s.hit ?? -1e9)) / 1000;
+    const ring = age >= 0 && age < 1.8 ? Math.exp(-2.6 * age) : 0; // 1 when struck, fades out
+    const hue = 20 + chord * 27;
+    const at = (t, strand = 0) => {
+      const wave = (3 + ring * 9) * Math.sin(t * 14 - time / 170 + strand * TAU / 2 + chord);
+      const pluck = ring * 30 * (Math.sin(Math.PI * t) * Math.cos(time / 24)
+        + .4 * Math.sin(3 * Math.PI * t) * Math.sin(time / 16));
+      const off = Math.sin(Math.PI * t) * wave + pluck;
+      return { x: a.x + dx * t + nx * off, y: a.y + dy * t + ny * off };
+    };
+    const trace = strand => () => {
+      ctx.moveTo(a.x, a.y);
+      for (let i = 1; i <= 36; i++) { const p = at(i / 36, strand); ctx.lineTo(p.x, p.y); }
+    };
+
+    neon(trace(0), hue, 2.6, 1 + ring);
+    ctx.strokeStyle = `hsl(${hue + 50} 100% 75% / .7)`; // second strand twists around the first
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); trace(1)(); ctx.stroke();
+
+    // beads of light travelling along the string
+    for (let i = 0; i < 3; i++) {
+      const p = at((time / 1600 + i / 3 + chord * .07) % 1);
+      orb(p.x, p.y, 3 + ring * 3, hue + 30);
+    }
+    for (const p of [a, b]) {
+      orb(p.x, p.y, 6 + ring * 5, hue);
+      arcs(p, 13 + ring * 6, hue, time / 300);
+      if (ring) {
+        ctx.strokeStyle = `hsl(${hue} 100% 70% / ${ring})`;
+        ctx.lineWidth = 3 * ring;
+        ctx.beginPath(); ctx.arc(p.x, p.y, 12 + age * 80, 0, TAU); ctx.stroke();
+      }
+    }
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${16 + ring * 14}px system-ui`;
+    ctx.textAlign = 'center';
+    ctx.fillText(CHORDS[chord].name, a.x + dx / 2, a.y + dy / 2 - 16 - ring * 22);
+
+    if (s.hit !== undefined && played.get(s) !== s.hit && age < .3) {
+      played.set(s, s.hit);
+      for (let i = 0; i < 24; i++) {
+        const p = at(Math.random());
+        sparks.push({ x: p.x, y: p.y, vx: (Math.random() - .5) * 180, vy: -40 - Math.random() * 140, life: 1, hue });
+      }
+      for (let i = 0; i < 3; i++) {
+        const p = at(.25 + i * .25);
+        notes.push({ x: p.x, y: p.y, life: 1, hue, sign: i % 2 ? '♫' : '♪', phase: i * 2 });
+      }
+    }
+  }
+
+  function particles(dt) {
+    sparks = sparks.filter(p => (p.life -= dt * 1.2) > 0).slice(-500);
+    for (const p of sparks) {
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 190 * dt;
+      ctx.strokeStyle = `hsl(${p.hue} 100% 75% / ${p.life})`;
+      ctx.lineWidth = 1 + 2 * p.life;
+      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * .04, p.y - p.vy * .04); ctx.stroke();
+    }
+    notes = notes.filter(n => (n.life -= dt * .7) > 0).slice(-60);
+    ctx.font = '26px system-ui';
+    for (const n of notes) {
+      n.y -= 55 * dt;
+      ctx.fillStyle = `hsl(${n.hue} 100% 80% / ${n.life})`;
+      ctx.fillText(n.sign, n.x + Math.sin(n.life * 9 + n.phase) * 14, n.y - 20);
+    }
+  }
+
+  return function render(hands, strings, time, showBones, ring) {
+    const dt = Math.max(0, Math.min(.05, (time - previous) / 1000));
+    previous = time;
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.globalCompositeOperation = 'lighter'; // overlapping light adds up
+    if (showBones) [...hands].sort((a, b) => a[0].x - b[0].x).forEach((h, i) => skeleton(h, i, time, dt));
+    for (const s of strings.list) string(s, time);
+    if (strings.draft) string(strings.draft, time);
+    particles(dt);
+    ctx.globalCompositeOperation = 'source-over';
+    if (ring) {
+      ctx.strokeStyle = '#ff4d4d';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.arc(ring.x, ring.y, 34, -Math.PI / 2, -Math.PI / 2 + ring.progress * TAU);
+      ctx.stroke();
+    }
+  };
+}
+
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const status = document.getElementById('status');
+const render = createRenderer(canvas.getContext('2d'));
+const strings = createStrings(playChord);
+let storage = null;
+try { storage = localStorage; } catch { /* blocked */ }
+const gestures = createGestures(strings, storage);
+let notice = '', noticeUntil = 0, ring;
+addEventListener('pointerdown', unlockAudio);
+let facing = 'user', showBones = true, landmarker, stream, lastFrame = -1, hands = [];
+
+async function startCamera() {
+  stream?.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+  document.body.classList.toggle('mirror', facing === 'user');
+}
+
+async function loadModel() {
+  const files = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm');
+  const options = delegate => ({
+    baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate },
+    runningMode: 'VIDEO', numHands: 2
+  });
+  try { return await HandLandmarker.createFromOptions(files, options('GPU')); }
+  catch { return HandLandmarker.createFromOptions(files, options('CPU')); }
+}
+
+// The video is cropped to fill the screen, so landmarks need the same crop.
+function toScreen(landmarks) {
+  const w = canvas.width, h = canvas.height;
+  const s = Math.max(w / video.videoWidth, h / video.videoHeight);
+  const vw = video.videoWidth * s, vh = video.videoHeight * s;
+  return landmarks.map(p => {
+    const x = (w - vw) / 2 + p.x * vw;
+    return { x: facing === 'user' ? w - x : x, y: (h - vh) / 2 + p.y * vh };
+  });
+}
+
+function loop(time) {
+  if (canvas.width !== innerWidth || canvas.height !== innerHeight) {
+    strings.scale(innerWidth / canvas.width, innerHeight / canvas.height);
+    canvas.width = innerWidth; canvas.height = innerHeight;
+  }
+  if (video.readyState >= 2 && video.currentTime !== lastFrame) {
+    lastFrame = video.currentTime;
+    hands = landmarker.detectForVideo(video, time).landmarks.map(toScreen);
+    strings.update(hands, time, canvas.width * 0.9);
+    status.textContent = strings.list.length
+      ? `${strings.list.length} / ${MAX_STRINGS} strings`
+      : 'Tap once for sound. Pinch with both hands, stretch, then let go.';
+  }
+  const gesture = gestures.update(hands, time);
+  ring = gesture.ring;
+  if (gesture.message) { notice = gesture.message; noticeUntil = time + 1500; }
+  if (time < noticeUntil) status.textContent = notice;
+  render(hands, strings, time, showBones, ring);
+  requestAnimationFrame(loop);
+}
+
+document.getElementById('undo').onclick = () => strings.undo();
+document.getElementById('clear').onclick = () => strings.clear();
+document.getElementById('teach').onclick = () => gestures.teach(performance.now());
+document.getElementById('reset').onclick = () => {
+  gestures.forget();
+  notice = 'Open palm clears again'; noticeUntil = performance.now() + 2000;
+};
+document.getElementById('flip').onclick = async () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCamera(); } catch (e) { status.textContent = `Camera error: ${e.message}`; }
+};
+document.getElementById('bones').onclick = e => {
+  showBones = !showBones;
+  e.target.textContent = showBones ? 'Hide skeleton' : 'Show skeleton';
+};
+
+document.getElementById('start').onclick = async e => {
+  unlockAudio();
+  e.target.remove();
+  try {
+    status.textContent = 'Starting camera…';
+    await startCamera();
+    status.textContent = 'Loading hand tracking…';
+    landmarker = await loadModel();
+    requestAnimationFrame(loop);
+  } catch (err) {
+    status.textContent = `Could not start: ${err.message}`;
+  }
+};
+</script>
+</body>
+</html>
